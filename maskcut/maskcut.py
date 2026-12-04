@@ -50,9 +50,17 @@ def get_affinity_matrix(feats, tau, eps=1e-5):
 
 def second_smallest_eigenvector(A, D):
     # get the second smallest eigenvector from affinity matrix
-    _, eigenvectors = eigh(D-A, D, subset_by_index=[1,2])
-    eigenvec = np.copy(eigenvectors[:, 0])
-    second_smallest_vec = eigenvectors[:, 0]
+    # (D - A) x = lambda D x with D diagonal and positive is, for y = D^1/2 x, the symmetric problem
+    # (I - D^-1/2 A D^-1/2) y = lambda y: solved with torch.linalg.eigh on the GPU instead of scipy's generalized eigh
+    # on the CPU. x = D^-1/2 y has the same normalisation as scipy's (x^T D x = 1).
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    affinity = torch.from_numpy(A).to(device, torch.float64)
+    degree_inv_sqrt = 1 / torch.sqrt(torch.tensor(np.diag(D)).to(device, torch.float64))
+    laplacian = torch.eye(len(affinity), device=device, dtype=torch.float64) \
+        - degree_inv_sqrt[:, None] * affinity * degree_inv_sqrt[None, :]
+    _, eigenvectors = torch.linalg.eigh(laplacian)
+    second_smallest_vec = (degree_inv_sqrt * eigenvectors[:, 1]).cpu().numpy()
+    eigenvec = np.copy(second_smallest_vec)
     return eigenvec, second_smallest_vec
 
 def get_salient_areas(second_smallest_vec):
