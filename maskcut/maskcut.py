@@ -66,12 +66,14 @@ def second_smallest_eigenvector(A, D):
 def second_smallest_eigenvector_lobpcg(feats, tau, eps=1e-5):
     # The same graph and eigenvector as get_affinity_matrix and second_smallest_eigenvector, kept on the GPU: the
     # second largest eigenvector of D^-1/2 A D^-1/2 (the largest is D^1/2 1) with LOBPCG, which needs only matrix
-    # products. For patch grids too large for a dense eigendecomposition (fixed_size 960: 14400 patches).
-    feats = F.normalize(feats, p=2, dim=0).double()
-    affinity = torch.where(feats.transpose(0, 1) @ feats > tau, 1.0, eps).double()
+    # products. For patch grids too large for a dense eigendecomposition (fixed_size 960: 14400 patches). It converges
+    # in about 20 iterations; at most 60 are run, as the rare non-converging cases (the second and third eigenvalues
+    # nearly equal, so the eigenvector is ambiguous anyway) would otherwise take 25 times longer.
+    feats = F.normalize(feats, p=2, dim=0)
+    affinity = torch.where(feats.transpose(0, 1) @ feats > tau, 1.0, eps).double()  # thresholded in float32 as above
     degree_inv_sqrt = affinity.sum(dim=1).rsqrt()
     normalized = degree_inv_sqrt[:, None] * affinity * degree_inv_sqrt[None, :]
-    eigenvalues, eigenvectors = torch.lobpcg(normalized, k=4, largest=True, niter=500, tol=1e-5)
+    eigenvalues, eigenvectors = torch.lobpcg(normalized, k=4, largest=True, niter=60, tol=1e-5)
     second = torch.argsort(eigenvalues, descending=True)[1]
     second_smallest_vec = (degree_inv_sqrt * eigenvectors[:, second]).cpu().numpy()
     return np.copy(second_smallest_vec), second_smallest_vec
