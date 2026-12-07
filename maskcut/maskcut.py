@@ -63,6 +63,19 @@ def second_smallest_eigenvector(A, D):
     eigenvec = np.copy(second_smallest_vec)
     return eigenvec, second_smallest_vec
 
+def second_smallest_eigenvector_lobpcg(feats, tau, eps=1e-5):
+    # The same graph and eigenvector as get_affinity_matrix and second_smallest_eigenvector, kept on the GPU: the
+    # second largest eigenvector of D^-1/2 A D^-1/2 (the largest is D^1/2 1) with LOBPCG, which needs only matrix
+    # products. For patch grids too large for a dense eigendecomposition (fixed_size 960: 14400 patches).
+    feats = F.normalize(feats, p=2, dim=0).double()
+    affinity = torch.where(feats.transpose(0, 1) @ feats > tau, 1.0, eps).double()
+    degree_inv_sqrt = affinity.sum(dim=1).rsqrt()
+    normalized = degree_inv_sqrt[:, None] * affinity * degree_inv_sqrt[None, :]
+    eigenvalues, eigenvectors = torch.lobpcg(normalized, k=4, largest=True, niter=500, tol=1e-5)
+    second = torch.argsort(eigenvalues, descending=True)[1]
+    second_smallest_vec = (degree_inv_sqrt * eigenvectors[:, second]).cpu().numpy()
+    return np.copy(second_smallest_vec), second_smallest_vec
+
 def get_salient_areas(second_smallest_vec):
     # get the area corresponding to salient objects.
     avg = np.sum(second_smallest_vec) / len(second_smallest_vec)
@@ -86,7 +99,8 @@ def get_masked_affinity_matrix(painting, feats, mask, ps):
     feats = ((1 - painting) * feats).view(dim, num_patch)
     return feats, painting
 
-def maskcut_forward(feats, dims, scales, init_image_size, tau=0, N=3, cpu=False):
+def maskcut_forward(feats, dims, scales, init_image_size, tau=0, N=3, cpu=False, eigensolver="eigh",
+                    min_mask_ratio=0.01):
     """
     Implementation of MaskCut.
     Inputs
@@ -96,6 +110,8 @@ def maskcut_forward(feats, dims, scales, init_image_size, tau=0, N=3, cpu=False)
       init_image_size: size of the image
       tau: thresold for graph construction
       N: number of pseudo-masks per image.
+      eigensolver: "eigh" (dense) or "lobpcg" (iterative, for large patch grids)
+      min_mask_ratio: masks after the first covering at most this fraction of the patches are dropped
     """
     bipartitions = []
     eigvecs = []
@@ -107,10 +123,13 @@ def maskcut_forward(feats, dims, scales, init_image_size, tau=0, N=3, cpu=False)
         else:
             feats, painting = get_masked_affinity_matrix(painting, feats, current_mask, ps)
 
-        # construct the affinity matrix
-        A, D = get_affinity_matrix(feats, tau)
-        # get the second smallest eigenvector
-        eigenvec, second_smallest_vec = second_smallest_eigenvector(A, D)
+        if eigensolver == "lobpcg":
+            eigenvec, second_smallest_vec = second_smallest_eigenvector_lobpcg(feats, tau)
+        else:
+            # construct the affinity matrix
+            A, D = get_affinity_matrix(feats, tau)
+            # get the second smallest eigenvector
+            eigenvec, second_smallest_vec = second_smallest_eigenvector(A, D)
         # get salient area
         bipartition = get_salient_areas(second_smallest_vec)
 
@@ -143,7 +162,7 @@ def maskcut_forward(feats, dims, scales, init_image_size, tau=0, N=3, cpu=False)
         # check if the extra mask is heavily overlapped with the previous one or is too small.
         if i >= 1:
             ratio = torch.sum(pseudo_mask) / pseudo_mask.size()[0] / pseudo_mask.size()[1]
-            if metric.IoU(current_mask, pseudo_mask) > 0.5 or ratio <= 0.01:
+            if metric.IoU(current_mask, pseudo_mask) > 0.5 or ratio <= min_mask_ratio:
                 pseudo_mask = np.zeros(dims)
                 pseudo_mask = torch.from_numpy(pseudo_mask)
                 if not cpu: pseudo_mask = pseudo_mask.to('cuda')
@@ -165,7 +184,8 @@ def maskcut_forward(feats, dims, scales, init_image_size, tau=0, N=3, cpu=False)
 
     return seed, bipartitions, eigvecs
 
-def maskcut(img_path, backbone,patch_size, tau, N=1, fixed_size=480, cpu=False) :
+def maskcut(img_path, backbone,patch_size, tau, N=1, fixed_size=480, cpu=False, eigensolver="eigh",
+            min_mask_ratio=0.01) :
     I = Image.open(img_path).convert('RGB')
     bipartitions, eigvecs = [], []
 
@@ -176,7 +196,7 @@ def maskcut(img_path, backbone,patch_size, tau, N=1, fixed_size=480, cpu=False) 
     if not cpu: tensor = tensor.cuda()
     feat = backbone(tensor)[0]
 
-    _, bipartition, eigvec = maskcut_forward(feat, [feat_h, feat_w], [patch_size, patch_size], [h,w], tau, N=N, cpu=cpu)
+    _, bipartition, eigvec = maskcut_forward(feat, [feat_h, feat_w], [patch_size, patch_size], [h,w], tau, N=N, cpu=cpu, eigensolver=eigensolver, min_mask_ratio=min_mask_ratio)
 
     bipartitions += bipartition
     eigvecs += eigvec
@@ -330,6 +350,10 @@ if __name__ == "__main__":
     parser.add_argument('--pretrain_path', type=str, default=None, help='path to pretrained model')
     parser.add_argument('--N', type=int, default=3, help='the maximum number of pseudo-masks per image')
     parser.add_argument('--cpu', action='store_true', help='use cpu')
+    parser.add_argument('--eigensolver', type=str, default='eigh', choices=['eigh', 'lobpcg'],
+                        help='dense eigendecomposition, or LOBPCG for large patch grids (needs a GPU)')
+    parser.add_argument('--min-mask-ratio', type=float, default=0.01,
+                        help='masks after the first covering at most this fraction of the image are dropped')
 
     args = parser.parse_args()
 
@@ -372,7 +396,8 @@ if __name__ == "__main__":
             # get pseudo-masks for each image using MaskCut
             try:
                 bipartitions, _, I_new = maskcut(img_path, backbone, args.patch_size, \
-                    args.tau, N=args.N, fixed_size=args.fixed_size, cpu=args.cpu)
+                    args.tau, N=args.N, fixed_size=args.fixed_size, cpu=args.cpu, eigensolver=args.eigensolver,
+                    min_mask_ratio=args.min_mask_ratio)
             except:
                 print(f'Skipping {img_name}')
                 continue
